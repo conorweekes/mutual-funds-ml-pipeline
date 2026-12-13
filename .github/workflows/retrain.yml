@@ -1,0 +1,84 @@
+# Additional implementation: scheduled retraining, with manual promotion.
+name: Continuous training (CT)
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * 1'
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: mutual-funds-ct
+  cancel-in-progress: false
+jobs:
+  retrain:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CI_ROOT: ${{ vars.W12_CI_ROOT }}
+      CT_OUTPUT: /tmp/mutual_funds_ct
+      CT_RESULT_URI: ${{ vars.W12_CI_ROOT }}/runs/${{ github.run_id }}-${{ github.run_attempt }}.zip
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install dependencies
+        run: |
+          python -m pip install -r notebook4_training/torch-requirements.txt --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r notebook4_training/requirements.txt
+      - uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@v3
+      - name: Retrieve the existing model and test examples
+        run: |
+          gcloud storage cp "$CI_ROOT/api_test_inputs.zip" /tmp/api_test_inputs.zip
+          python -m zipfile -e /tmp/api_test_inputs.zip notebook2_service
+      - name: Run existing Notebook 2 API tests
+        working-directory: notebook2_service
+        run: python -m pytest tests/test_api.py -q --tb=no
+      - uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+      - name: Retrieve training data and previous state
+        run: |
+          mkdir -p ci_inputs/incoming
+          gcloud storage cp "$CI_ROOT/base.zip" ci_inputs/base.zip
+          python - <<'PYTHON'
+          import os, subprocess
+          from pathlib import Path
+          root = os.environ['CI_ROOT']
+          # A failed listing fails the job; it is not treated as an empty folder.
+          listing = subprocess.check_output(['gcloud', 'storage', 'ls', '--recursive', root + '/'], text=True).splitlines()
+          state_uri = root + '/state.zip'
+          generation = '0'
+          if state_uri in listing:
+              generation = subprocess.check_output(['gcloud', 'storage', 'objects', 'describe', state_uri, '--format=value(generation)'], text=True).strip()
+              assert generation.isdigit() and generation != '0'
+              subprocess.run(['gcloud', 'storage', 'cp', state_uri + '#' + generation, 'ci_inputs/state.zip'], check=True)
+          Path('ci_inputs/state_generation.txt').write_text(generation)
+          for uri in listing:
+              if uri.startswith(root + '/incoming/') and uri.endswith('.csv'):
+                  name = uri.removeprefix(root + '/incoming/')
+                  assert '/' not in name, 'Use a flat incoming folder'
+                  subprocess.run(['gcloud', 'storage', 'cp', uri, 'ci_inputs/incoming/' + name], check=True)
+          PYTHON
+      - name: Validate data and retrain if needed
+        run: python notebook4_training/run_ct.py
+      - uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+      - name: Back up results and update state
+        run: |
+          python -c "import shutil; shutil.make_archive('ct_results', 'zip', '/tmp/mutual_funds_ct')"
+          gcloud storage cp --if-generation-match=0 ct_results.zip "$CT_RESULT_URI"
+          if [ "$(cat "$CT_OUTPUT/state_changed.txt")" = yes ]; then
+            python -c "import shutil; shutil.make_archive('ct_state', 'zip', '/tmp/mutual_funds_ct/state')"
+            gcloud storage cp --if-generation-match="$(cat ci_inputs/state_generation.txt)" ct_state.zip "$CI_ROOT/state.zip"
+          fi
+          echo "Results saved. Model deployment remains manual."
