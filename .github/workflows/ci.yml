@@ -1,0 +1,37 @@
+# Additional implementation: automatic API tests.
+name: API tests (CI)
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  test:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CI_ROOT: ${{ vars.W12_CI_ROOT }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install dependencies
+        run: |
+          python -m pip install -r notebook4_training/torch-requirements.txt --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r notebook4_training/requirements.txt
+      - uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@v3
+      - name: Retrieve the existing model and test examples
+        run: |
+          gcloud storage cp "$CI_ROOT/api_test_inputs.zip" /tmp/api_test_inputs.zip
+          python -m zipfile -e /tmp/api_test_inputs.zip notebook2_service
+      - name: Run existing Notebook 2 API tests
+        working-directory: notebook2_service
+        run: python -m pytest tests/test_api.py -q --tb=no
