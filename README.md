@@ -1,4 +1,5 @@
 # Mutual Funds ML Pipeline
+**Author:** Conor Weekes  
 
 ## Project Overview
 
